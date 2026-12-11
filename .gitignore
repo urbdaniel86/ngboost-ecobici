@@ -1,0 +1,12 @@
+# Datos: no se suben. Se descargan y regeneran corriendo R/01 a R/04
+data/
+
+# R y RStudio
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# Python (entorno de reticulate)
+__pycache__/
+.venv/
