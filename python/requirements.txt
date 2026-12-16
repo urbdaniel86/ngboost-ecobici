@@ -1,0 +1,4 @@
+ngboost==0.6.1
+numpy==2.5.5
+scipy==1.18.1
+scikit-learn==1.10.0

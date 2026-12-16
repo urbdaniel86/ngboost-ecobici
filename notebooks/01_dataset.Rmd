@@ -1,0 +1,196 @@
+---
+title: "1. El dataset: viajes de EcoBici por estación y día"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+# Todas las rutas son relativas a la carpeta del proyecto (un nivel arriba de notebooks/)
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 5.5)
+```
+
+**Pregunta del trabajo:** ¿cuántos viajes van a salir de una estación de EcoBici en un día dado,
+y con qué incertidumbre?
+
+En este notebook vamos a conocer los datos con los que trabajamos: de dónde salen, qué columnas
+tienen y cuáles van a usar los modelos.
+
+# Librerías
+
+```{r}
+library(data.table)   # leer y manipular tablas
+library(ggplot2)      # gráficos
+source("R/tema.R")    # estilo gráfico común a todos los notebooks
+```
+
+# De dónde salen los datos
+
+El dataset final lo arman cuatro scripts que están en `R/`. No hace falta volver a correrlos
+(descargan unos 380 MB), pero conviene saber qué hace cada uno:
+
+| Script | Qué hace |
+| --- | --- |
+| `01_descarga.R` | Baja los viajes de EcoBici 2024 y 2025, el clima diario (Open-Meteo) y los feriados |
+| `02_limpieza.R` | Limpia los viajes (saca los de menos de 1 minuto o más de 24 h) y los cuenta por estación de origen y día |
+| `03_tabla_estacion_dia.R` | Completa con ceros los días sin viajes y le pega el clima y los feriados a cada día |
+| `04_seleccion_estaciones.R` | Sortea 21 estaciones (7 de demanda alta, 7 media, 7 baja) y arma el dataset final |
+
+Cada fila del resultado es **una estación en un día**.
+
+```{r}
+d <- fread("data/processed/dataset_final.csv", encoding = "UTF-8")
+dim(d)
+```
+
+Son 21 estaciones × 731 días (todo 2024, que es bisiesto, y todo 2025) = 15.351 filas.
+
+```{r}
+head(d)
+```
+
+# Las 18 columnas
+
+```{r}
+str(d)
+```
+
+No todas las columnas entran a los modelos. Cada una tiene un rol:
+
+| Columna | Qué es | Rol |
+| --- | --- | --- |
+| `n_viajes` | Viajes que salieron de la estación ese día | **Target: lo que queremos predecir** |
+| `estacion` | Nombre de la estación | **Feature** |
+| `mes` | Mes, de 1 a 12 | **Feature** |
+| `dia_semana` | Lunes a domingo | **Feature** |
+| `feriado` | ¿Es feriado nacional? | **Feature** |
+| `temp_max` | Temperatura máxima del día (°C) | **Feature** |
+| `precip_mm` | Lluvia del día (mm) | **Feature** |
+| `viento_max` | Viento máximo del día (km/h) | **Feature** |
+| `temp_min` | Temperatura mínima | Afuera: casi igual a la máxima (correlación 0,92) |
+| `llovio` | ¿Llovió 1 mm o más? | Afuera: sale de `precip_mm`. Sirve para comparar días con y sin lluvia |
+| `laborable` | ¿Es día hábil? | Afuera: sale de `dia_semana` y `feriado`. Sirve para comparar tipos de día |
+| `grupo_demanda` | Alta, media o baja | Afuera: lo determina la estación. Se usó para el sorteo |
+| `lat`, `lon` | Coordenadas de la estación | Afuera: solo para el mapa |
+| `id_estacion`, `fecha`, `anio` | Identificadores | Afuera: ordenan y separan los datos |
+| `particion` | Entrenamiento, validación o test | Afuera: indica para qué se usa cada fila |
+
+**En una frase:** predecimos `n_viajes` a partir de **dónde** (la estación), **cuándo** (mes, día de
+la semana, feriado) y **con qué clima** (temperatura, lluvia, viento).
+
+## Comprobamos que las columnas "afuera" son redundantes
+
+`laborable` se puede reconstruir exactamente con el día de la semana y el feriado:
+
+```{r}
+reconstruido <- !d$feriado & !(d$dia_semana %in% c("sábado", "domingo"))
+all(reconstruido == d$laborable)
+```
+
+`grupo_demanda` queda fijo una vez que sabemos la estación: cada estación tiene un solo grupo.
+
+```{r}
+d[, .(grupos_distintos = uniqueN(grupo_demanda)), by = estacion][, table(grupos_distintos)]
+```
+
+Si pusiéramos la estación y el grupo juntos en un modelo, el grupo no aportaría nada: el modelo
+no podría separar su efecto del de la estación (es *colinealidad perfecta*).
+
+Las dos temperaturas se mueven casi juntas:
+
+```{r}
+clima_diario <- unique(d[, .(fecha, temp_max, temp_min)])
+cor(clima_diario$temp_max, clima_diario$temp_min)
+```
+
+# Las 21 estaciones
+
+Se sortearon 7 estaciones de cada nivel de demanda, entre las 324 que funcionaron todo 2024 y 2025
+sin cortes de una semana o más.
+
+```{r}
+estaciones <- fread("output/estaciones_seleccionadas.csv", encoding = "UTF-8")
+estaciones[order(-media_2024), .(nombre, grupo_demanda, media_2024, media_2025)]
+```
+
+`media_2024` es el promedio de viajes por día. Va de unos 7 viajes diarios (Villa Soldati) a más
+de 75 (Congreso). Esa diferencia entre estaciones es lo primero que tiene que aprender cualquier modelo.
+
+# El target: `n_viajes`
+
+```{r}
+summary(d$n_viajes)
+```
+
+```{r}
+cat("Días sin ningún viaje:", sum(d$n_viajes == 0),
+    sprintf("(%.1f%% de las filas)", 100 * mean(d$n_viajes == 0)))
+```
+
+Es un **conteo**: números enteros, nunca negativos, con pocos ceros. Por eso usamos
+distribuciones para conteos (Poisson y Binomial Negativa) y no una Normal.
+
+```{r}
+ggplot(d, aes(n_viajes)) +
+  geom_histogram(binwidth = 2, fill = col_violeta, colour = "white", linewidth = 0.1) +
+  labs(title = "Viajes por estación y día", x = "Viajes en el día", y = "Cantidad de estación-días")
+```
+
+La cola larga a la derecha viene de las estaciones de mucha demanda.
+
+# Cómo se separan los datos
+
+Para comparar los modelos de forma honesta, los evaluamos con datos que **no vieron** al entrenar.
+
+| Partición | Período | Para qué |
+| --- | --- | --- |
+| `entrenamiento` | 2024, salvo la última semana de cada mes | Ajustar NGBoost mientras elegimos sus iteraciones |
+| `validacion` | 2024, la última semana de cada mes (los últimos 7 días) | Elegir cuántas iteraciones hace NGBoost |
+| `test` | todo 2025 | La comparación final. No se mira hasta el final |
+
+**¿Por qué la última semana de cada mes?** Así entrenamiento y validación tienen los 12 meses. Si
+validáramos con los últimos meses del año (por ejemplo, octubre a diciembre), el modelo se evaluaría
+en meses que nunca vio. Además, una semana completa trae exactamente un lunes, un martes, ..., un
+domingo: cada mes aporta todos los días de la semana por igual.
+
+Una vez elegidas las iteraciones, todos los modelos se entrenan con 2024 completo (entrenamiento
++ validación) y se evalúan en 2025. La validación solo se usa en NGBoost: los otros modelos no
+tienen nada que elegir y se ajustan directo con todo 2024.
+
+```{r}
+d[, .(filas = .N, dias = uniqueN(fecha), viajes = sum(n_viajes)), by = particion]
+```
+
+Comprobamos que la validación tiene 7 días de cada mes y 12 de cada día de la semana:
+
+```{r}
+dias_val <- unique(d[particion == "validacion", .(fecha, mes, dia_semana)])
+table(dias_val$mes)
+table(dias_val$dia_semana)
+```
+
+```{r, fig.height = 4}
+congreso <- d[estacion == "008 - Congreso"]
+congreso[, particion := factor(particion, levels = c("entrenamiento", "validacion", "test"))]
+
+ggplot(congreso, aes(as.IDate(fecha), n_viajes, fill = particion)) +
+  geom_col(width = 1) +
+  scale_fill_manual(values = c(entrenamiento = col_violeta, validacion = col_salvia, test = col_coral)) +
+  labs(title = "Viajes diarios en Congreso y las tres particiones", x = NULL, y = "Viajes en el día")
+```
+
+Se ve el ritmo semanal (los picos son días hábiles, los pozos fines de semana), la caída de verano y
+días sueltos muy bajos, que en general coinciden con lluvia o feriados. En 2024, cada franja verde
+es la última semana de un mes (validación).
+
+# Resumen
+
+- Cada fila es una estación en un día: 21 estaciones × 731 días.
+- El target es `n_viajes`, un conteo.
+- Los modelos usan 7 features: estación, mes, día de la semana, feriado, temperatura máxima,
+  lluvia en mm y viento.
+- Entrenamos con 2024 y evaluamos en 2025.
+
+Sigue: **`02_eda.Rmd`**, el análisis exploratorio.

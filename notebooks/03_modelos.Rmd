@@ -1,0 +1,354 @@
+---
+title: "3. Los cuatro modelos"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 5.5)
+```
+
+Ajustamos cuatro modelos, de menos a más flexibles. Todos predicen una **distribución** de viajes
+para cada estación y día, no solo un número.
+
+| Modelo | Distribución | Media (μ) | Dispersión |
+| --- | --- | --- | --- |
+| GLM Poisson | Poisson | lineal en las features (escala log) | no tiene: varianza = media |
+| GLM Binomial Negativa | Binomial Negativa | lineal en las features | **un solo θ** para todos los días |
+| GAMLSS NBI | Binomial Negativa | lineal en las features | **lineal en las features**: cambia según el día |
+| NGBoost | Binomial Negativa | **árboles** (boosting) | **árboles** (boosting) |
+
+Los cuatro usan las mismas 7 features. Lo que cambia es **qué** pueden hacer depender de ellas y
+**cómo**: los modelos lineales suman efectos, y los árboles pueden capturar curvas e interacciones.
+
+Este notebook ajusta los modelos y guarda sus predicciones para 2025. La comparación está en
+`04_evaluacion.Rmd`.
+
+# Librerías y datos
+
+```{r}
+library(data.table)
+library(ggplot2)
+library(MASS)        # glm.nb
+library(gamlss)      # GAMLSS
+library(reticulate)  # para usar NGBoost, que está en Python
+source("R/tema.R")
+```
+
+```{r}
+d <- fread("data/processed/dataset_final.csv", encoding = "UTF-8")
+dias <- c("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+d[, `:=`(
+  fecha      = as.IDate(fecha),
+  estacion   = factor(estacion),
+  mes        = factor(mes, levels = 1:12),
+  dia_semana = factor(dia_semana, levels = dias),
+  feriado    = as.integer(feriado)
+)]
+
+entrena <- d[anio == 2024]   # todo 2024: para ajustar
+test    <- d[anio == 2025]   # todo 2025: solo para evaluar, en el notebook 4
+c(entrena = nrow(entrena), test = nrow(test))
+```
+
+La fórmula de la media es la misma para todos los modelos:
+
+```{r}
+formula_media <- n_viajes ~ estacion + mes + dia_semana + feriado + temp_max + precip_mm + viento_max
+```
+
+`estacion`, `mes` y `dia_semana` entran como **factores**: el modelo estima un efecto propio para
+cada estación, cada mes y cada día, sin suponer un orden entre ellos.
+
+# Modelo 1: GLM Poisson
+
+El modelo más simple para conteos:
+
+$$Y \sim \text{Poisson}(\mu), \qquad \log \mu = \beta_0 + \beta_1 x_1 + \dots + \beta_p x_p$$
+
+```{r}
+m_pois <- glm(formula_media, family = poisson, data = entrena)
+```
+
+Los coeficientes están en escala log. Si aplicamos `exp()`, se leen como **efectos multiplicativos**.
+
+```{r}
+efectos <- exp(coef(m_pois))
+round(efectos[c("dia_semanasábado", "dia_semanadomingo", "feriado", "temp_max", "precip_mm", "viento_max")], 3)
+```
+
+Por ejemplo, un domingo tiene alrededor de un tercio de los viajes de un lunes (0,33), y cada milímetro de
+lluvia multiplica los viajes por ~0,98, o sea, un 2% menos.
+
+**El problema de la Poisson:** supone que la varianza es igual a la media. Una forma de chequearlo
+es el **cociente de dispersión**: la suma de los residuos de Pearson al cuadrado dividida por los
+grados de libertad. Si la Poisson fuera correcta, daría cerca de 1.
+
+```{r}
+sum(residuals(m_pois, type = "pearson")^2) / df.residual(m_pois)
+```
+
+Da bastante más que 1: los datos varían mucho más de lo que la Poisson permite. Sus intervalos de
+predicción van a ser demasiado angostos.
+
+# Modelo 2: GLM Binomial Negativa
+
+Agrega un parámetro de dispersión θ:
+
+$$Y \sim \text{BN}(\mu, \theta), \qquad \text{Var}(Y) = \mu + \frac{\mu^2}{\theta}, \qquad \log \mu = \beta_0 + \beta_1 x_1 + \dots$$
+
+`MASS::glm.nb` estima los β y θ por máxima verosimilitud.
+
+```{r}
+m_nb <- glm.nb(formula_media, data = entrena)
+c(theta = m_nb$theta, error_estandar = m_nb$SE.theta)
+```
+
+θ ≈ 8,6 es **un solo valor para todas las estaciones y todos los días**. Es justo lo que pone en
+duda nuestra hipótesis.
+
+Los efectos sobre la media son casi iguales a los de la Poisson:
+
+```{r}
+round(exp(coef(m_nb))[c("dia_semanasábado", "dia_semanadomingo", "feriado", "temp_max", "precip_mm", "viento_max")], 3)
+```
+
+Lo que cambia es la **forma de la distribución alrededor de la media**. El AIC (más bajo = mejor
+ajuste, penalizando la cantidad de parámetros) lo muestra:
+
+```{r}
+c(Poisson = AIC(m_pois), `Binomial Negativa` = AIC(m_nb))
+```
+
+# Modelo 3: GAMLSS con Binomial Negativa (NBI)
+
+GAMLSS permite que **cada parámetro** de la distribución tenga su propia fórmula:
+
+$$\log \mu = \text{(features de la media)}, \qquad \log \sigma = \text{(features de la dispersión)}$$
+
+En la parametrización `NBI` de gamlss, $\sigma = 1/\theta$, así que $\text{Var}(Y) = \mu + \sigma \mu^2$:
+**σ más grande = más dispersión** (al revés que θ).
+
+## ¿Qué fórmula usamos para la dispersión?
+
+Probamos varias opciones y las comparamos con el **BIC** de 2024. El BIC es como el AIC pero penaliza
+más los parámetros. Elegimos con 2024 y no con el test, para que la comparación final sea justa.
+
+```{r}
+opciones_sigma <- list(
+  "constante (= GLM BN)"           = ~ 1,
+  "día + feriado"                  = ~ dia_semana + feriado,
+  "día + feriado + lluvia"         = ~ dia_semana + feriado + precip_mm,
+  "estación + día + feriado + lluvia" = ~ estacion + dia_semana + feriado + precip_mm,
+  "las 7 features"                 = ~ estacion + mes + dia_semana + feriado + temp_max + precip_mm + viento_max
+)
+entrena_df <- as.data.frame(entrena)   # gamlss prefiere data.frame
+
+comparacion <- rbindlist(lapply(names(opciones_sigma), function(nombre) {
+  m <- gamlss(formula_media, sigma.formula = opciones_sigma[[nombre]],
+              family = NBI(), data = entrena_df, trace = FALSE)
+  data.table(sigma = nombre, parametros = m$df.fit, AIC = round(AIC(m)), BIC = round(BIC(m)))
+}))
+comparacion[order(BIC)]
+```
+
+Modelar la dispersión mejora mucho el ajuste en 2024: el BIC baja unos 770 puntos respecto de σ constante.
+Nos quedamos con la de menor BIC: **estación + día + feriado + lluvia**. Es también la que pide la
+hipótesis: la dispersión depende de dónde, qué día y si llueve.
+
+```{r}
+m_gamlss <- gamlss(formula_media,
+                   sigma.formula = ~ estacion + dia_semana + feriado + precip_mm,
+                   family = NBI(), data = entrena_df, trace = FALSE)
+```
+
+Los coeficientes de σ dicen cómo cambia la dispersión. Con `exp()` se leen como multiplicadores:
+
+```{r}
+coef_sigma <- coef(m_gamlss, what = "sigma")
+round(exp(coef_sigma[c("dia_semanasábado", "dia_semanadomingo", "feriado", "precip_mm")]), 3)
+```
+
+Un σ más grande indica más dispersión. Sábados, domingos y feriados tienen bastante más dispersión
+que un lunes, y la lluvia también la aumenta. Es lo mismo que vimos a ojo en el EDA, ahora dentro
+de un solo modelo.
+
+# Modelo 4: NGBoost con Binomial Negativa
+
+## Cómo conectamos R con Python
+
+NGBoost es una librería de Python. Desde R la usamos con `reticulate`, que permite llamar código
+Python como si fuera R. El proyecto tiene un entorno de Python propio en la carpeta `.venv`, con
+`ngboost` instalado.
+
+```{r}
+use_virtualenv(normalizePath(".venv"), required = TRUE)
+ngboost <- import("ngboost")
+arboles <- import("sklearn.tree")
+cat("ngboost", ngboost$`__version__`)
+```
+
+## La distribución Binomial Negativa
+
+`ngboost` no trae una Binomial Negativa, así que la escribimos nosotros en `python/ngb_negbin.py`.
+Para que NGBoost pueda usar una distribución, hay que darle tres cosas:
+
+1. **El score**: el log score, $-\log P(y)$. Es lo que el boosting minimiza.
+2. **El gradiente del score** respecto de los parámetros $(\log \mu, \log \theta)$: hacia dónde moverlos.
+3. **La información de Fisher**: con ella, NGBoost convierte el gradiente común en el
+   **gradiente natural**, la idea central del paper.
+
+```{r}
+negbin <- import_from_path("ngb_negbin", path = "python")
+negbin$NegativeBinomial
+```
+
+## Las features como matriz
+
+NGBoost recibe una matriz numérica. La estación pasa a 21 columnas de 0 y 1 (*one-hot*). El mes y
+el día de la semana quedan como números (1 a 12 y 1 a 7): los árboles cortan por umbrales, así
+que pueden separar, por ejemplo, "sábado y domingo" con un solo corte (día ≥ 6).
+
+```{r}
+matriz_features <- function(datos) {
+  cbind(
+    model.matrix(~ estacion - 1, datos),   # 21 columnas, una por estación
+    mes        = as.integer(datos$mes),
+    dia_semana = as.integer(datos$dia_semana),
+    feriado    = datos$feriado,
+    temp_max   = datos$temp_max,
+    precip_mm  = datos$precip_mm,
+    viento_max = datos$viento_max
+  )
+}
+dim(matriz_features(entrena))
+```
+
+## Paso 1: elegir cuántas iteraciones
+
+El boosting suma árboles uno a uno. Con pocos árboles el modelo aprende poco. Con demasiados,
+memoriza el entrenamiento. Para elegir cuántos, entrenamos con 2024 sin la última semana de cada mes,
+y vamos mirando el score en esas últimas semanas (la partición de validación). Cuando deja de mejorar
+durante 100 iteraciones seguidas, se detiene (*early stopping*).
+
+```{r}
+hiperparametros <- list(
+  Dist          = negbin$NegativeBinomial,
+  Base          = arboles$DecisionTreeRegressor(max_depth = 4L),  # cada árbol: hasta 4 niveles de cortes
+  learning_rate = 0.02,    # cuánto aporta cada árbol
+  random_state  = 2026L,
+  verbose       = FALSE
+)
+
+tr  <- d[particion == "entrenamiento"]
+val <- d[particion == "validacion"]
+
+ngb_val <- do.call(ngboost$NGBRegressor, c(hiperparametros, n_estimators = 2000L))
+invisible(ngb_val$fit(matriz_features(tr), tr$n_viajes,
+            X_val = matriz_features(val), Y_val = val$n_viajes,
+            early_stopping_rounds = 100L))
+mejor_iter <- ngb_val$best_val_loss_itr + 1L
+mejor_iter
+```
+
+```{r, fig.height = 4.5}
+curva <- data.table(
+  iteracion     = seq_along(ngb_val$evals_result$train$LOGSCORE),
+  entrenamiento = unlist(ngb_val$evals_result$train$LOGSCORE),
+  validacion    = unlist(ngb_val$evals_result$val$LOGSCORE)
+)
+ggplot(melt(curva, id.vars = "iteracion"), aes(iteracion, value, colour = variable)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = mejor_iter, linetype = "dashed", colour = "grey40") +
+  labs(title = "NGBoost: log score por iteración",
+       subtitle = "Línea punteada: la iteración con mejor score en validación",
+       x = "Iteración (cantidad de árboles)", y = "Log score (más bajo = mejor)")
+```
+
+El score de entrenamiento sigue bajando siempre; el de validación se estanca y empieza a subir. Ahí
+está el punto en que el modelo deja de aprender patrones y empieza a memorizar.
+
+Un detalle: los días seguidos se parecen (el clima y la demanda de una semana se parecen a los de la
+anterior), así que la validación queda algo "pegada" al entrenamiento y puede ser un poco optimista.
+No es grave: solo la usamos para elegir la cantidad de árboles, y la comparación honesta es con 2025.
+
+## Paso 2: reentrenar con todo 2024
+
+Con la cantidad de iteraciones elegida, reentrenamos con 2024 completo, igual que los otros modelos.
+
+```{r}
+ngb <- do.call(ngboost$NGBRegressor, c(hiperparametros, n_estimators = mejor_iter))
+invisible(ngb$fit(matriz_features(entrena), entrena$n_viajes))
+```
+
+## ¿Qué features usa cada parámetro?
+
+NGBoost entrena **un conjunto de árboles por parámetro**: uno para μ y otro para θ. Podemos ver
+qué features usó más cada uno. Sumamos las 21 columnas de estación en una sola.
+
+```{r, fig.height = 4.5}
+imp <- ngb$feature_importances_   # una fila por parámetro (μ y θ), una columna por feature
+colnames(imp) <- colnames(matriz_features(entrena[1:2]))
+imp <- data.table(parametro = c("μ (media)", "θ (dispersión)"), imp)
+imp <- melt(imp, id.vars = "parametro", variable.name = "feature", value.name = "importancia")
+imp[grepl("^estacion", feature), feature := "estacion"]
+imp <- imp[, .(importancia = sum(importancia)), by = .(parametro, feature)]
+
+ggplot(imp, aes(importancia, reorder(feature, importancia), fill = parametro)) +
+  geom_col(colour = "black", alpha = 0.8, show.legend = FALSE) +
+  facet_wrap(~ parametro) +
+  scale_fill_manual(values = c(col_violeta, col_coral)) +
+  labs(title = "NGBoost: importancia de cada feature", x = "Importancia (proporción)", y = NULL)
+```
+
+# Predicciones para 2025
+
+Para cada modelo y cada fila de 2025 guardamos los parámetros de la distribución predicha: la media
+μ y la dispersión θ. En la Poisson, θ es infinito: sin dispersión extra. Con esos dos números se puede
+calcular cualquier cosa sobre la distribución: probabilidades, intervalos, scores.
+
+```{r}
+test_df <- as.data.frame(test)
+dist_ngb_test <- ngb$pred_dist(matriz_features(test))
+
+predicciones <- rbind(
+  data.table(modelo = "GLM Poisson",   mu = predict(m_pois, test, type = "response"), theta = Inf),
+  data.table(modelo = "GLM Bin. Neg.", mu = predict(m_nb, test, type = "response"), theta = m_nb$theta),
+  data.table(modelo = "GAMLSS NBI",
+             mu    = predict(m_gamlss, "mu", newdata = test_df, type = "response", data = entrena_df),
+             theta = 1 / predict(m_gamlss, "sigma", newdata = test_df, type = "response", data = entrena_df)),
+  data.table(modelo = "NGBoost NB",
+             mu    = as.numeric(dist_ngb_test$params$mu),
+             theta = as.numeric(dist_ngb_test$params$theta))
+)
+# Le pegamos a cada predicción los datos de la fila (estación, fecha, clima, viajes reales)
+predicciones <- cbind(test[rep(seq_len(.N), 4)], predicciones)
+predicciones[, modelo := factor(modelo, levels = names(col_modelos))]
+predicciones[, .(mu_promedio = mean(mu), theta_mediana = median(theta)), by = modelo]
+```
+
+También guardamos la media que predice NGBoost para 2024. La vamos a usar en el notebook 4 para
+separar cuánto gana NGBoost por la media y cuánto por la dispersión.
+
+```{r}
+mu_ngb_2024 <- as.numeric(ngb$pred_dist(matriz_features(entrena))$params$mu)
+
+dir.create("output/modelos", recursive = TRUE, showWarnings = FALSE)
+saveRDS(list(predicciones = predicciones,
+             entrena_ngb  = data.table(entrena, mu = mu_ngb_2024),
+             theta_glm_nb = m_nb$theta),
+        "output/modelos/predicciones.rds")
+```
+
+# Resumen
+
+- **GLM Poisson:** sus residuos varían mucho más de lo que el modelo permite.
+- **GLM Binomial Negativa:** un solo θ ≈ 8,6 para todos los días.
+- **GAMLSS:** la dispersión depende de la estación, el día, el feriado y la lluvia. Mejora mucho
+  el BIC de 2024.
+- **NGBoost:** dos conjuntos de árboles, uno para μ y otro para θ, entrenados con el gradiente natural.
+
+Sigue: **`04_evaluacion.Rmd`**, ¿cuál predice mejor 2025?

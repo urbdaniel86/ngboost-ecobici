@@ -1,0 +1,375 @@
+---
+title: "2. Análisis exploratorio (EDA)"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 5.5)
+```
+
+Antes de modelar, miramos los datos para responder tres preguntas:
+
+1. ¿Qué variables se relacionan con la cantidad de viajes?
+2. ¿Hay variables redundantes que convenga dejar afuera?
+3. ¿Hay indicios de nuestra hipótesis? La hipótesis es que **la variabilidad de los viajes no es
+   la misma todos los días**.
+
+**Solo miramos 2024.** 2025 es el test: si tomáramos decisiones mirándolo, la comparación final
+de los modelos dejaría de ser honesta.
+
+# Librerías y datos
+
+```{r}
+library(data.table)
+library(ggplot2)
+library(GGally)   # ggpairs: matriz de gráficos de a pares
+library(MASS)     # glm.nb: GLM Binomial Negativa
+source("R/tema.R")
+
+# Cada gráfico se muestra y además se guarda en output/eda/ para usarlo en las diapositivas
+dir.create("output/eda", recursive = TRUE, showWarnings = FALSE)
+guardar <- function(g, archivo, ancho = 9, alto = 6) {
+  ggsave(file.path("output/eda", archivo), g, width = ancho, height = alto, dpi = 130, bg = "white")
+  g
+}
+col_target <- col_coral   # en todos los gráficos, el target va en coral
+col_resto  <- col_gris
+```
+
+```{r}
+d <- fread("data/processed/dataset_final.csv", encoding = "UTF-8")[anio == 2024]
+d[, `:=`(
+  fecha         = as.IDate(fecha),
+  estacion      = factor(estacion),
+  grupo_demanda = factor(grupo_demanda, levels = c("baja", "media", "alta")),
+  dia_semana    = factor(dia_semana, levels = c("lunes", "martes", "miércoles", "jueves",
+                                                "viernes", "sábado", "domingo")),
+  mes           = factor(mes, levels = 1:12)
+)]
+```
+
+Creamos tres variables auxiliares, **solo para describir** (no entran a los modelos):
+
+- `n_rel`, los **viajes relativos**: los viajes del día divididos por el promedio de esa estación.
+  Congreso promedia 77 viajes y Villa Soldati 7, así que en viajes absolutos cualquier gráfico muestra
+  sobre todo la diferencia entre estaciones. Un `n_rel` de 1,2 quiere decir "20% más que un día típico
+  de esa estación", y así se pueden comparar todas juntas.
+- `tipo_dia`: laborable, o fin de semana / feriado.
+- `clima`: una fila por fecha. El clima es el mismo para las 21 estaciones, así que para describirlo
+  usamos una fila por día y no 21 copias.
+
+```{r}
+d[, n_rel := n_viajes / mean(n_viajes), by = estacion]
+d[, tipo_dia := factor(fifelse(laborable, "laborable", "fin de semana o feriado"),
+                       levels = c("laborable", "fin de semana o feriado"))]
+clima <- unique(d[, .(fecha, mes, temp_max, temp_min, precip_mm, llovio, viento_max)])
+```
+
+# 1. Resumen
+
+```{r}
+cat("Filas:", nrow(d), "| estaciones:", uniqueN(d$estacion), "| días:", uniqueN(d$fecha), "\n")
+summary(d[, .(n_viajes, temp_max, temp_min, precip_mm, viento_max,
+              feriado, llovio, laborable, grupo_demanda, dia_semana)])
+```
+
+# 2. Distribución de cada variable
+
+## El target
+
+```{r, fig.height = 7}
+g <- ggplot(d, aes(n_viajes)) +
+  geom_histogram(binwidth = 2, fill = col_target, colour = "white", linewidth = 0.1) +
+  facet_wrap(~ grupo_demanda, ncol = 1, scales = "free_y",
+             labeller = labeller(grupo_demanda = function(x) paste("demanda", x))) +
+  labs(title = "Viajes por estación y día (2024)",
+       subtitle = "Conteos asimétricos: la escala depende mucho del nivel de demanda",
+       x = "Viajes en el día", y = "Cantidad de estación-días")
+guardar(g, "01_target_histograma.png", alto = 7)
+```
+
+## El clima (un valor por día)
+
+```{r}
+clima_largo <- melt(clima[, .(fecha, `Temperatura máxima (°C)` = temp_max,
+                              `Temperatura mínima (°C)` = temp_min,
+                              `Precipitación (mm)` = precip_mm,
+                              `Viento máximo (km/h)` = viento_max)],
+                    id.vars = "fecha")
+g <- ggplot(clima_largo, aes(value)) +
+  geom_histogram(bins = 30, fill = col_violeta, colour = "white", linewidth = 0.1) +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Clima diario en CABA, 2024", x = NULL, y = "Días")
+guardar(g, "02_clima_histogramas.png")
+```
+
+La precipitación es 0 la mayoría de los días, con pocos días de mucha lluvia.
+
+## El calendario
+
+```{r}
+cal <- unique(d[, .(fecha, dia_semana, feriado, llovio, tipo_dia)])
+cal[, .(dias = .N), by = tipo_dia]
+cat("Feriados:", sum(cal$feriado), "| días con lluvia (1 mm o más):", sum(cal$llovio), "\n")
+```
+
+# 3. Pares de variables (`ggpairs`)
+
+Una matriz de gráficos de a pares:
+
+- **En la diagonal**, la distribución de cada variable.
+- **Debajo**, el gráfico de cada par: puntos si las dos son numéricas, cajas si una es categórica.
+- **Arriba**, la correlación de Spearman entre las dos.
+
+Los paneles donde participa el target (`n_viajes`) van en **coral**; el resto, en gris.
+Usamos Spearman y no Pearson porque mide si dos variables suben y bajan juntas sin exigir una
+relación lineal, y no le afectan los valores extremos de la lluvia.
+
+```{r}
+participa_target <- function(mapping) {
+  "n_viajes" %in% vapply(mapping, rlang::as_label, character(1))
+}
+color_panel <- function(mapping) if (participa_target(mapping)) col_target else col_resto
+
+panel_puntos <- function(data, mapping, ...) {
+  ggplot(data, mapping) + geom_point(alpha = 0.12, size = 0.4, colour = color_panel(mapping))
+}
+panel_densidad <- function(data, mapping, ...) {
+  ggplot(data, mapping) + geom_density(fill = color_panel(mapping), colour = "black", alpha = 0.7)
+}
+panel_cajas <- function(data, mapping, ...) {
+  ggplot(data, mapping) + geom_boxplot(fill = color_panel(mapping), alpha = 0.7,
+                                       outlier.size = 0.3, outlier.alpha = 0.3)
+}
+panel_barras <- function(data, mapping, ...) {
+  ggplot(data, mapping) + geom_bar(fill = color_panel(mapping), colour = "black", alpha = 0.7)
+}
+panel_conteo <- function(data, mapping, ...) {   # dos variables categóricas
+  ggplot(data, mapping) + geom_count(colour = color_panel(mapping))
+}
+panel_cor <- function(data, mapping, ...) {
+  x <- rlang::eval_tidy(mapping$x, data); y <- rlang::eval_tidy(mapping$y, data)
+  r <- cor(x, y, method = "spearman")
+  ggplot() + annotate("text", x = 0, y = 0, label = sprintf("%.2f", r), size = 5,
+                      colour = color_panel(mapping), fontface = "bold") + theme_void()
+}
+```
+
+```{r, fig.width = 12, fig.height = 11}
+pares <- d[, .(n_viajes, temp_max, temp_min, precip_mm, viento_max,
+               feriado = factor(feriado, labels = c("no", "sí")),
+               tipo_dia = factor(tipo_dia, labels = c("laborable", "finde/feriado")))]
+g <- ggpairs(pares,
+             upper = list(continuous = panel_cor, combo = panel_cajas, discrete = panel_conteo),
+             lower = list(continuous = panel_puntos, combo = panel_cajas, discrete = panel_conteo),
+             diag  = list(continuous = panel_densidad, discrete = panel_barras),
+             progress = FALSE) +
+  labs(title = "Pares de variables, 2024 (en coral, los paneles con el target)")
+guardar(g, "03_ggpairs.png", ancho = 12, alto = 11)
+```
+
+**Qué mirar:**
+
+- **Primera fila y primera columna:** el target contra cada variable. La relación más fuerte es con
+  el tipo de día: los días laborables tienen muchos más viajes.
+- **`temp_max` y `temp_min`:** correlación cercana a 0,9. Llevan casi la misma información, así que
+  dejamos solo la máxima.
+- **La lluvia** tiene una correlación débil con el target, pero eso no quiere decir que no importe:
+  casi todos los días llueve 0, y el efecto aparece en los pocos días con lluvia (sección 5).
+
+# 4. Mapa de calor de correlaciones
+
+Incluimos a propósito las variables derivadas, para ver cuáles son redundantes.
+
+```{r, fig.width = 8, fig.height = 7}
+num <- d[, .(n_viajes, n_rel, temp_max, temp_min, precip_mm,
+             llovio = as.numeric(llovio), viento_max,
+             feriado = as.numeric(feriado), laborable = as.numeric(laborable),
+             fin_de_semana = as.numeric(dia_semana %in% c("sábado", "domingo")),
+             mes = as.numeric(mes))]
+m <- cor(num, method = "spearman")
+cor_largo <- as.data.table(as.table(m))
+setnames(cor_largo, c("var1", "var2", "r"))
+cor_largo[, `:=`(var1 = factor(var1, levels = colnames(m)),
+                 var2 = factor(var2, levels = rev(colnames(m))))]
+g <- ggplot(cor_largo, aes(var1, var2, fill = r)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", r)), size = 3) +
+  scale_fill_gradient2(low = col_violeta, mid = "white", high = col_coral, limits = c(-1, 1)) +
+  labs(title = "Correlaciones (Spearman), 2024", x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank(),
+        legend.title = element_text())
+guardar(g, "04_heatmap_correlaciones.png", ancho = 8, alto = 7)
+```
+
+**Qué mirar:**
+
+- `temp_max` y `temp_min` (0,92), `precip_mm` y `llovio` (0,82), `laborable` y `fin_de_semana` (−0,91):
+  son las parejas redundantes. De cada una queda solo una en los modelos.
+- `n_rel` se relaciona más con `laborable` (0,68) que `n_viajes` (0,55). Al sacar la diferencia
+  entre estaciones, el efecto del tipo de día aparece con más claridad.
+
+# 5. Viajes según cada variable
+
+Usamos los viajes relativos (`n_rel`), para que la diferencia entre estaciones no tape el efecto de
+cada variable. La línea punteada marca un día típico (1).
+
+```{r, fig.width = 10, fig.height = 7}
+d[, lluvia := cut(precip_mm, c(-Inf, 0, 1, 5, 20, Inf), right = TRUE,
+                  labels = c("0 mm", "hasta 1", "1-5", "5-20", "más de 20"))]
+categoricas <- rbind(
+  d[, .(variable = "Día de la semana", nivel = as.character(dia_semana), n_rel)],
+  d[, .(variable = "Mes", nivel = sprintf("%02d", as.integer(mes)), n_rel)],
+  d[, .(variable = "Feriado", nivel = fifelse(feriado, "sí", "no"), n_rel)],
+  d[, .(variable = "Lluvia del día", nivel = as.character(lluvia), n_rel)]
+)
+categoricas[, nivel := factor(nivel, levels = unique(c(levels(d$dia_semana), sprintf("%02d", 1:12),
+                                                       "no", "sí", levels(d$lluvia))))]
+g <- ggplot(categoricas, aes(nivel, n_rel)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_boxplot(fill = col_target, alpha = 0.7, outlier.size = 0.3, outlier.alpha = 0.3) +
+  facet_wrap(~ variable, scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) +
+  labs(title = "Viajes relativos según calendario y lluvia, 2024",
+       x = NULL, y = "Viajes / promedio de la estación") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+guardar(g, "05_target_vs_categoricas.png", ancho = 10, alto = 7)
+```
+
+- **Día de la semana:** sábado y domingo quedan por debajo de la mitad de un día típico.
+- **Lluvia:** cuanto más llueve, menos viajes, y la caja se estira: también cambia la variabilidad.
+
+```{r, fig.width = 10, fig.height = 4.5}
+continuas <- melt(d[, .(n_rel, `Temperatura máxima (°C)` = temp_max,
+                        `Precipitación (mm)` = precip_mm,
+                        `Viento máximo (km/h)` = viento_max)],
+                  id.vars = "n_rel")
+g <- ggplot(continuas, aes(value, n_rel)) +
+  geom_point(alpha = 0.08, size = 0.5, colour = col_resto) +
+  geom_smooth(method = "loess", formula = y ~ x, colour = col_target, se = FALSE, linewidth = 1.2) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey50") +
+  facet_wrap(~ variable, scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) +
+  labs(title = "Viajes relativos según el clima, 2024 (curva: tendencia suavizada)",
+       x = NULL, y = "Viajes / promedio de la estación")
+guardar(g, "06_target_vs_clima.png", ancho = 10, alto = 4.5)
+```
+
+El efecto de la temperatura **no es lineal**: sube hasta unos 25 °C y después baja. Un GLM con
+`temp_max` lineal no puede representar esa curva; un modelo de árboles como NGBoost sí.
+
+# 6. Sobredispersión: ¿sirve la Poisson?
+
+En la Poisson la varianza es igual a la media. Si comparamos media y varianza de cada estación
+y caen sobre la línea punteada, la Poisson alcanza. Si caen arriba, hay **sobredispersión**.
+
+```{r}
+mv <- d[, .(media = mean(n_viajes), varianza = var(n_viajes)), by = .(estacion, grupo_demanda)]
+mv[, .(estacion, grupo_demanda, media = round(media, 1),
+       var_sobre_media = round(varianza / media, 1))][order(-media)]
+```
+
+```{r, fig.width = 8, fig.height = 5.5}
+g <- ggplot(mv, aes(media, varianza, colour = grupo_demanda)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_point(size = 3) +
+  scale_x_log10() + scale_y_log10() +
+  annotate("text", x = 8, y = 10, label = "varianza = media (Poisson)",
+           hjust = 0, size = 3.5, colour = "grey40") +
+  labs(title = "Media y varianza de los viajes diarios por estación, 2024",
+       subtitle = "Escalas logarítmicas. Todas las estaciones están muy por encima de la línea de Poisson",
+       x = "Media de viajes por día", y = "Varianza", colour = "Demanda") +
+  theme(legend.title = element_text())
+guardar(g, "07_media_vs_varianza.png", ancho = 8, alto = 5.5)
+```
+
+La varianza es entre 3,5 y 22 veces la media. Por eso usamos la **Binomial Negativa**, que agrega un
+parámetro de dispersión θ:
+
+$$\text{Var}(Y) = \mu + \frac{\mu^2}{\theta}$$
+
+Con θ chico, la varianza crece mucho por encima de la media. Con θ muy grande, se parece a la Poisson.
+
+# 7. La hipótesis, a ojo
+
+**Pregunta:** una vez que tenemos en cuenta todo lo que mueve la media (estación, mes, día, feriado
+y clima), ¿la dispersión que sobra es la misma todos los días, o cambia según la lluvia o el tipo de día?
+
+**Cómo:** ajustamos el mismo GLM Binomial Negativa **por separado** en cada subgrupo (por ejemplo,
+días con lluvia y días secos) y comparamos el θ estimado. Recordá: **θ más chico = más dispersión**.
+Si los θ difieren entre subgrupos, la dispersión no es constante, y un GLM con un solo θ se queda
+corto. Eso es lo que GAMLSS y NGBoost pueden modelar.
+
+```{r}
+formula_media <- n_viajes ~ estacion + mes + dia_semana + feriado + temp_max + precip_mm + viento_max
+
+theta_en <- function(datos) {
+  # Saca de la fórmula las variables que no varían dentro del subgrupo
+  # (por ejemplo, en "laborable" el feriado siempre es FALSE)
+  vars <- all.vars(formula_media)[-1]
+  vars <- vars[vapply(vars, function(v) uniqueN(datos[[v]]) > 1, logical(1))]
+  m <- glm.nb(reformulate(vars, response = "n_viajes"), data = datos)
+  data.table(filas = nrow(datos), theta = m$theta,
+             inf = m$theta - 1.96 * m$SE.theta, sup = m$theta + 1.96 * m$SE.theta)
+}
+
+cortes <- rbind(
+  d[, theta_en(.SD), by = .(nivel = fifelse(llovio, "con lluvia (1 mm o más)", "seco"))][, corte := "Lluvia"],
+  d[, theta_en(.SD), by = .(nivel = as.character(tipo_dia))][, corte := "Tipo de día"],
+  d[, theta_en(.SD), by = .(nivel = paste("demanda", grupo_demanda))][, corte := "Nivel de demanda"]
+)
+todos <- theta_en(d)
+cat(sprintf("Theta con todos los datos juntos: %.1f\n", todos$theta))
+cortes[, .(corte, nivel, filas, theta = round(theta, 1), ic95 = sprintf("%.1f a %.1f", inf, sup))]
+```
+
+```{r, fig.width = 8, fig.height = 6}
+g <- ggplot(cortes, aes(theta, nivel)) +
+  geom_vline(xintercept = todos$theta, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(aes(xmin = inf, xmax = sup), colour = col_violeta, linewidth = 1, size = 0.6) +
+  facet_wrap(~ corte, ncol = 1, scales = "free_y") +
+  labs(title = "¿Cambia la dispersión según el tipo de día? (2024)",
+       subtitle = "θ de un GLM Binomial Negativa en cada subgrupo, con IC 95%.\nMás chico = más dispersión. Línea punteada: θ con todos los datos juntos",
+       x = "θ", y = NULL)
+guardar(g, "08_dispersion_por_subgrupo.png", ancho = 8, alto = 6)
+```
+
+**Lectura:**
+
+- **Tipo de día:** la diferencia más grande. Los fines de semana y feriados son mucho más dispersos
+  (θ ≈ 6,5) que los laborables (θ ≈ 13,5). Tiene sentido: el uso de un día hábil es rutina (ir a
+  trabajar), y el de un domingo depende de planes que cambian mucho.
+- **Lluvia:** los días con lluvia son algo más dispersos que los secos, y los intervalos no se superponen.
+- **Nivel de demanda:** no hay un patrón claro.
+
+Es exploratorio: los intervalos suponen días independientes, y no lo son del todo, porque las 21
+estaciones comparten el clima de cada día. Pero es un buen indicio a favor de la hipótesis.
+
+# 8. Mapa de las estaciones
+
+```{r, fig.width = 8, fig.height = 7}
+est <- unique(d[, .(estacion, grupo_demanda, lat, lon)])
+g <- ggplot(est, aes(lon, lat, colour = grupo_demanda)) +
+  geom_point(size = 3.5) +
+  geom_text(aes(label = sub("^\\d+ - ", "", estacion)), size = 2.8, vjust = -1.1, show.legend = FALSE) +
+  coord_quickmap() +
+  labs(title = "Las 21 estaciones de la muestra", x = "Longitud", y = "Latitud", colour = "Demanda") +
+  theme(legend.title = element_text())
+guardar(g, "09_mapa_estaciones.png", ancho = 8, alto = 7)
+```
+
+La muestra está repartida por toda la ciudad, no concentrada en el centro.
+
+# Resumen
+
+- Hay **sobredispersión** clara: la Poisson no alcanza, y usamos la Binomial Negativa.
+- De las parejas redundantes nos quedamos con `temp_max`, `precip_mm` y `dia_semana` + `feriado`.
+- El efecto de la temperatura es **no lineal**.
+- **La dispersión cambia según el tipo de día y la lluvia.** Es el indicio a favor de la hipótesis
+  y la razón para probar modelos que estiman la dispersión (GAMLSS y NGBoost).
+
+Sigue: **`03_modelos.Rmd`**.

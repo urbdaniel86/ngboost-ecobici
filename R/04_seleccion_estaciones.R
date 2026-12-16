@@ -1,7 +1,8 @@
 # =============================================================================
 # 04_seleccion_estaciones.R
-# Elige las 20 estaciones del trabajo con un sorteo estratificado por nivel de
-# demanda y arma el dataset final, con la partición entrenamiento/validación/test.
+# Elige las 21 estaciones del trabajo con un sorteo estratificado por nivel de
+# demanda y arma el dataset final, con la partición entrenamiento/validación/test
+# (validación = última semana de cada mes de 2024).
 #
 # Criterios de elegibilidad (las dos condiciones a la vez):
 #   1. Funcionó de punta a punta: primer viaje a más tardar el 15/01/2024 y
@@ -12,8 +13,8 @@
 #      ceros que quedan en la tabla son ceros reales.
 #
 # Sorteo: las elegibles se ordenan por viajes promedio por día en 2024 y se
-# cortan en terciles (baja, media, alta). Se sortean 7 de demanda alta, 7 de
-# media y 6 de baja, con semilla fija para que el resultado sea reproducible.
+# cortan en terciles (baja, media, alta). Se sortean 7 estaciones de cada
+# grupo (21 en total), con semilla fija para que el resultado sea reproducible.
 #
 # Salidas: data/processed/dataset_final.csv
 #          output/estaciones_seleccionadas.csv
@@ -44,7 +45,7 @@ print(elegibles[, .(estaciones = .N, min = min(media_2024), max = max(media_2024
 
 # --- Sorteo estratificado ---------------------------------------------------------
 set.seed(2026)
-cupos <- c(alta = 7, media = 7, baja = 6)
+cupos <- c(alta = 7, media = 7, baja = 7)
 seleccion <- elegibles[, .SD[sample(.N, cupos[as.character(grupo_demanda)])],
                        by = grupo_demanda]
 setorder(seleccion, grupo_demanda, -media_2024)
@@ -57,10 +58,16 @@ final <- tabla[id_estacion %in% seleccion$id_estacion]
 final <- seleccion[, .(id_estacion, estacion = nombre, grupo_demanda, lat, lon)][
   final, on = "id_estacion"]
 
-# Partición temporal: entrenar con 2024 (validación = oct-dic, solo para elegir
-# las iteraciones de NGBoost) y evaluar con todo 2025.
+# Partición: entrenar con 2024 y evaluar con todo 2025.
+# Dentro de 2024, la validación (solo para elegir las iteraciones de NGBoost) es
+# la última semana de cada mes: los últimos 7 días. Así entrenamiento y
+# validación tienen los 12 meses, y cada mes aporta exactamente un lunes, un
+# martes, ..., un domingo a la validación. Queda 77% / 23% de 2024.
+final[, fecha := as.IDate(fecha)]
+final[, ultimo_dia_mes := max(mday(fecha)), by = .(anio, mes)]
 final[, particion := fifelse(anio == 2025, "test",
-                     fifelse(mes >= 10, "validacion", "entrenamiento"))]
+                     fifelse(mday(fecha) > ultimo_dia_mes - 7, "validacion", "entrenamiento"))]
+final[, ultimo_dia_mes := NULL]
 
 setcolorder(final, c("id_estacion", "estacion", "grupo_demanda", "lat", "lon",
                      "fecha", "anio", "mes", "dia_semana", "laborable", "feriado",

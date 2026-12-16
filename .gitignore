@@ -10,3 +10,6 @@ data/
 # Python (entorno de reticulate)
 __pycache__/
 .venv/
+
+# Predicciones de los modelos (se regeneran con notebooks/03_modelos.Rmd)
+output/modelos/
