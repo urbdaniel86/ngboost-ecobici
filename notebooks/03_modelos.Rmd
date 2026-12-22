@@ -17,7 +17,7 @@ para cada estación y día, no solo un número.
 | Modelo | Distribución | Media (μ) | Dispersión |
 | --- | --- | --- | --- |
 | GLM Poisson | Poisson | lineal en las features (escala log) | no tiene: varianza = media |
-| GLM Binomial Negativa | Binomial Negativa | lineal en las features | **un solo θ** para todos los días |
+| GLM Binomial Negativa | Binomial Negativa | lineal en las features | **un solo σ** para todos los días |
 | GAMLSS NBI | Binomial Negativa | lineal en las features | **lineal en las features**: cambia según el día |
 | NGBoost | Binomial Negativa | **árboles** (boosting) | **árboles** (boosting) |
 
@@ -96,19 +96,20 @@ predicción van a ser demasiado angostos.
 
 # Modelo 2: GLM Binomial Negativa
 
-Agrega un parámetro de dispersión θ:
+Agrega un parámetro de dispersión σ:
 
-$$Y \sim \text{BN}(\mu, \theta), \qquad \text{Var}(Y) = \mu + \frac{\mu^2}{\theta}, \qquad \log \mu = \beta_0 + \beta_1 x_1 + \dots$$
+$$Y \sim \text{BN}(\mu, \sigma), \qquad \text{Var}(Y) = \mu + \sigma \mu^2, \qquad \log \mu = \beta_0 + \beta_1 x_1 + \dots$$
 
-`MASS::glm.nb` estima los β y θ por máxima verosimilitud.
+`MASS::glm.nb` estima los β y la dispersión por máxima verosimilitud. Informa la dispersión como θ = 1/σ,
+así que la invertimos.
 
 ```{r}
 m_nb <- glm.nb(formula_media, data = entrena)
-c(theta = m_nb$theta, error_estandar = m_nb$SE.theta)
+sigma_glm <- 1 / m_nb$theta
+sigma_glm
 ```
 
-θ ≈ 8,6 es **un solo valor para todas las estaciones y todos los días**. Es justo lo que pone en
-duda nuestra hipótesis.
+σ ≈ 0,12 es **un solo valor para todas las estaciones y todos los días**. Este modelo supone que la dispersión es constante, mientras que nuestra hipótesis plantea que depende de las covariables.
 
 Los efectos sobre la media son casi iguales a los de la Poisson:
 
@@ -123,14 +124,16 @@ ajuste, penalizando la cantidad de parámetros) lo muestra:
 c(Poisson = AIC(m_pois), `Binomial Negativa` = AIC(m_nb))
 ```
 
+Entonces, para modelar la dispersión necesitamos **GAMLSS o NGBoost**.
+
 # Modelo 3: GAMLSS con Binomial Negativa (NBI)
 
 GAMLSS permite que **cada parámetro** de la distribución tenga su propia fórmula:
 
 $$\log \mu = \text{(features de la media)}, \qquad \log \sigma = \text{(features de la dispersión)}$$
 
-En la parametrización `NBI` de gamlss, $\sigma = 1/\theta$, así que $\text{Var}(Y) = \mu + \sigma \mu^2$:
-**σ más grande = más dispersión** (al revés que θ).
+La familia `NBI` de gamlss usa la misma parametrización que venimos usando,
+$\text{Var}(Y) = \mu + \sigma \mu^2$: **σ más grande = más dispersión**.
 
 ## ¿Qué fórmula usamos para la dispersión?
 
@@ -155,9 +158,9 @@ comparacion <- rbindlist(lapply(names(opciones_sigma), function(nombre) {
 comparacion[order(BIC)]
 ```
 
-Modelar la dispersión mejora mucho el ajuste en 2024: el BIC baja unos 770 puntos respecto de σ constante.
-Nos quedamos con la de menor BIC: **estación + día + feriado + lluvia**. Es también la que pide la
-hipótesis: la dispersión depende de dónde, qué día y si llueve.
+Modelar la dispersión mejora el ajuste en 2024: el BIC baja unos 770 puntos respecto de σ constante.
+Nos quedamos con la de menor BIC: **estación + día + feriado + lluvia**, que además coincide con la
+hipótesis de partida.
 
 ```{r}
 m_gamlss <- gamlss(formula_media,
@@ -173,8 +176,8 @@ round(exp(coef_sigma[c("dia_semanasábado", "dia_semanadomingo", "feriado", "pre
 ```
 
 Un σ más grande indica más dispersión. Sábados, domingos y feriados tienen bastante más dispersión
-que un lunes, y la lluvia también la aumenta. Es lo mismo que vimos a ojo en el EDA, ahora dentro
-de un solo modelo.
+que un lunes, y la lluvia también la aumenta. Coincide con lo observado en el EDA, ahora dentro de un
+solo modelo.
 
 # Modelo 4: NGBoost con Binomial Negativa
 
@@ -194,12 +197,16 @@ cat("ngboost", ngboost$`__version__`)
 ## La distribución Binomial Negativa
 
 `ngboost` no trae una Binomial Negativa, así que la escribimos nosotros en `python/ngb_negbin.py`.
-Para que NGBoost pueda usar una distribución, hay que darle tres cosas:
+Para sumar una distribución a NGBoost hay que programar tres elementos:
 
-1. **El score**: el log score, $-\log P(y)$. Es lo que el boosting minimiza.
-2. **El gradiente del score** respecto de los parámetros $(\log \mu, \log \theta)$: hacia dónde moverlos.
-3. **La información de Fisher**: con ella, NGBoost convierte el gradiente común en el
-   **gradiente natural**, la idea central del paper.
+1. **La regla de puntuación** (*proper scoring rule*): usamos el log score, $-\log P(y)$. Es la función de
+   pérdida que el boosting minimiza.
+2. **El gradiente** de esa regla respecto de los parámetros de la distribución: indica en qué dirección
+   aumenta la pérdida.
+3. **La matriz de información de Fisher**: multiplicando el gradiente ordinario por su inversa se obtiene
+   el **gradiente natural**.
+
+Internamente, los parámetros son $(\log \mu, \log n)$, con $n = 1/\sigma$ (en el código, `theta`).
 
 ```{r}
 negbin <- import_from_path("ngb_negbin", path = "python")
@@ -271,10 +278,6 @@ ggplot(melt(curva, id.vars = "iteracion"), aes(iteracion, value, colour = variab
 El score de entrenamiento sigue bajando siempre; el de validación se estanca y empieza a subir. Ahí
 está el punto en que el modelo deja de aprender patrones y empieza a memorizar.
 
-Un detalle: los días seguidos se parecen (el clima y la demanda de una semana se parecen a los de la
-anterior), así que la validación queda algo "pegada" al entrenamiento y puede ser un poco optimista.
-No es grave: solo la usamos para elegir la cantidad de árboles, y la comparación honesta es con 2025.
-
 ## Paso 2: reentrenar con todo 2024
 
 Con la cantidad de iteraciones elegida, reentrenamos con 2024 completo, igual que los otros modelos.
@@ -284,71 +287,57 @@ ngb <- do.call(ngboost$NGBRegressor, c(hiperparametros, n_estimators = mejor_ite
 invisible(ngb$fit(matriz_features(entrena), entrena$n_viajes))
 ```
 
-## ¿Qué features usa cada parámetro?
-
-NGBoost entrena **un conjunto de árboles por parámetro**: uno para μ y otro para θ. Podemos ver
-qué features usó más cada uno. Sumamos las 21 columnas de estación en una sola.
-
-```{r, fig.height = 4.5}
-imp <- ngb$feature_importances_   # una fila por parámetro (μ y θ), una columna por feature
-colnames(imp) <- colnames(matriz_features(entrena[1:2]))
-imp <- data.table(parametro = c("μ (media)", "θ (dispersión)"), imp)
-imp <- melt(imp, id.vars = "parametro", variable.name = "feature", value.name = "importancia")
-imp[grepl("^estacion", feature), feature := "estacion"]
-imp <- imp[, .(importancia = sum(importancia)), by = .(parametro, feature)]
-
-ggplot(imp, aes(importancia, reorder(feature, importancia), fill = parametro)) +
-  geom_col(colour = "black", alpha = 0.8, show.legend = FALSE) +
-  facet_wrap(~ parametro) +
-  scale_fill_manual(values = c(col_violeta, col_coral)) +
-  labs(title = "NGBoost: importancia de cada feature", x = "Importancia (proporción)", y = NULL)
-```
-
 # Predicciones para 2025
 
 Para cada modelo y cada fila de 2025 guardamos los parámetros de la distribución predicha: la media
-μ y la dispersión θ. En la Poisson, θ es infinito: sin dispersión extra. Con esos dos números se puede
-calcular cualquier cosa sobre la distribución: probabilidades, intervalos, scores.
+μ y la dispersión σ. La Poisson no tiene parámetro de dispersión: su varianza es igual a la media, y eso
+equivale a σ = 0. Con esos dos números se puede calcular cualquier cosa sobre la distribución:
+probabilidades, intervalos, scores.
 
 ```{r}
 test_df <- as.data.frame(test)
 dist_ngb_test <- ngb$pred_dist(matriz_features(test))
 
 predicciones <- rbind(
-  data.table(modelo = "GLM Poisson",   mu = predict(m_pois, test, type = "response"), theta = Inf),
-  data.table(modelo = "GLM Bin. Neg.", mu = predict(m_nb, test, type = "response"), theta = m_nb$theta),
+  data.table(modelo = "GLM Poisson",   mu = predict(m_pois, test, type = "response"), sigma = 0),
+  data.table(modelo = "GLM Bin. Neg.", mu = predict(m_nb, test, type = "response"), sigma = sigma_glm),
   data.table(modelo = "GAMLSS NBI",
              mu    = predict(m_gamlss, "mu", newdata = test_df, type = "response", data = entrena_df),
-             theta = 1 / predict(m_gamlss, "sigma", newdata = test_df, type = "response", data = entrena_df)),
+             sigma = predict(m_gamlss, "sigma", newdata = test_df, type = "response", data = entrena_df)),
   data.table(modelo = "NGBoost NB",
              mu    = as.numeric(dist_ngb_test$params$mu),
-             theta = as.numeric(dist_ngb_test$params$theta))
+             sigma = 1 / as.numeric(dist_ngb_test$params$theta))
 )
 # Le pegamos a cada predicción los datos de la fila (estación, fecha, clima, viajes reales)
 predicciones <- cbind(test[rep(seq_len(.N), 4)], predicciones)
 predicciones[, modelo := factor(modelo, levels = names(col_modelos))]
-predicciones[, .(mu_promedio = mean(mu), theta_mediana = median(theta)), by = modelo]
+predicciones[, .(mu_promedio = mean(mu), sigma_mediana = median(sigma)), by = modelo]
 ```
 
 También guardamos la media que predice NGBoost para 2024. La vamos a usar en el notebook 4 para
-separar cuánto gana NGBoost por la media y cuánto por la dispersión.
+separar cuánto gana NGBoost por la media y cuánto por la dispersión. Y guardamos la importancia de cada
+feature para cada parámetro, que también se muestra ahí.
 
 ```{r}
 mu_ngb_2024 <- as.numeric(ngb$pred_dist(matriz_features(entrena))$params$mu)
 
+importancia <- ngb$feature_importances_   # una fila por parámetro (μ y dispersión), una columna por feature
+colnames(importancia) <- colnames(matriz_features(entrena[1:2]))
+
 dir.create("output/modelos", recursive = TRUE, showWarnings = FALSE)
 saveRDS(list(predicciones = predicciones,
              entrena_ngb  = data.table(entrena, mu = mu_ngb_2024),
-             theta_glm_nb = m_nb$theta),
+             sigma_glm_nb = sigma_glm,
+             importancia  = importancia),
         "output/modelos/predicciones.rds")
 ```
 
 # Resumen
 
 - **GLM Poisson:** sus residuos varían mucho más de lo que el modelo permite.
-- **GLM Binomial Negativa:** un solo θ ≈ 8,6 para todos los días.
-- **GAMLSS:** la dispersión depende de la estación, el día, el feriado y la lluvia. Mejora mucho
+- **GLM Binomial Negativa:** un solo σ ≈ 0,12 para todos los días.
+- **GAMLSS:** la dispersión depende de la estación, el día, el feriado y la lluvia. Mejora
   el BIC de 2024.
-- **NGBoost:** dos conjuntos de árboles, uno para μ y otro para θ, entrenados con el gradiente natural.
+- **NGBoost:** dos conjuntos de árboles, uno para μ y otro para σ, entrenados con el gradiente natural.
 
 Sigue: **`04_evaluacion.Rmd`**, ¿cuál predice mejor 2025?

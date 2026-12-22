@@ -4,6 +4,7 @@
 #   1. Viajes de EcoBici 2024 y 2025 (portal de datos abiertos de la Ciudad)
 #   2. Clima diario de CABA (Open-Meteo, archivo histórico)
 #   3. Feriados nacionales (API pública argentinadatos.com)
+#   4. Límites de los barrios de CABA (portal de datos abiertos de la Ciudad)
 # Se corre una sola vez. Los archivos quedan en data/raw/ (fuera de git).
 # =============================================================================
 
@@ -52,5 +53,27 @@ feriados <- do.call(rbind, lapply(anios, function(anio) {
   fromJSON(sprintf("https://api.argentinadatos.com/v1/feriados/%d", anio))
 }))
 write.csv(feriados, "data/raw/feriados.csv", row.names = FALSE)
+
+# --- 4. Barrios de CABA (solo para el mapa de las estaciones) --------------------
+# Fuente: https://data.buenosaires.gob.ar/dataset/barrios
+# El GeoJSON trae un polígono por barrio (48). Lo pasamos a una tabla con los
+# vértices de cada polígono, que ggplot dibuja con geom_polygon sin paquetes extra.
+destino_barrios <- "data/raw/barrios_caba.csv"
+if (!file.exists(destino_barrios)) {
+  url_barrios <- paste0("https://cdn.buenosaires.gob.ar/datosabiertos/datasets/",
+                        "ministerio-de-educacion/barrios/barrios.geojson")
+  geo <- fromJSON(url_barrios, simplifyVector = FALSE)
+  barrios <- do.call(rbind, lapply(geo$features, function(f) {
+    vertices <- f$geometry$coordinates[[1]]  # borde exterior del polígono
+    data.frame(
+      barrio = f$properties$nombre,
+      comuna = f$properties$comuna,
+      orden  = seq_along(vertices),
+      lon    = vapply(vertices, `[[`, numeric(1), 1),
+      lat    = vapply(vertices, `[[`, numeric(1), 2)
+    )
+  }))
+  write.csv(barrios, destino_barrios, row.names = FALSE, fileEncoding = "UTF-8")
+}
 
 message("Descarga completa: ", paste(list.files("data/raw"), collapse = ", "))

@@ -15,6 +15,7 @@ predicciones probabilísticas mejor calibradas que un GLM con dispersión fija.
 | [Recorridos realizados EcoBici 2024 y 2025](https://data.buenosaires.gob.ar/dataset/bicicletas-publicas) | Viajes individuales, contados por estación de origen y día |
 | [Open-Meteo, clima histórico](https://open-meteo.com/en/docs/historical-weather-api) | Temperatura, precipitación y viento diarios en CABA |
 | [ArgentinaDatos, feriados](https://api.argentinadatos.com) | Feriados nacionales, incluidos los puente |
+| [Barrios de CABA](https://data.buenosaires.gob.ar/dataset/barrios) | Límites de los barrios, solo para el mapa de las estaciones |
 
 El dataset final tiene **21 estaciones × 731 días = 15.351 filas**. Las estaciones salen de un sorteo
 estratificado por nivel de demanda (7 alta, 7 media, 7 baja) entre las 324 que funcionaron sin
@@ -38,7 +39,7 @@ Abrí `ngboost-ecobici.Rproj` en RStudio para que las rutas funcionen.
 **1. Armar el dataset** (R ≥ 4.3, con `data.table` y `jsonlite`):
 
 ```r
-source("R/01_descarga.R")              # baja viajes (~380 MB), clima y feriados a data/raw/
+source("R/01_descarga.R")              # baja viajes (~380 MB), clima, feriados y barrios a data/raw/
 source("R/02_limpieza.R")              # limpia los viajes y cuenta por estación y día
 source("R/03_tabla_estacion_dia.R")    # completa los ceros y une clima y feriados
 source("R/04_seleccion_estaciones.R")  # sorteo de las 21 estaciones y dataset final

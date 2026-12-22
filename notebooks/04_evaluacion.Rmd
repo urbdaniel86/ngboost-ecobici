@@ -12,7 +12,7 @@ knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.heigh
 ```
 
 Los cuatro modelos se entrenaron con 2024. Ahora los evaluamos con **2025**, un año entero que
-ninguno vio.
+los modelos no vieron.
 
 Como cada modelo predice una **distribución**, no alcanza con medir qué tan cerca quedó la media.
 También queremos saber si la distribución entera es buena: si el valor real cayó donde el modelo
@@ -40,46 +40,47 @@ p[, .N, by = modelo]
 ```
 
 Cada fila tiene el valor real (`n_viajes`) y la distribución predicha por un modelo, dada por la
-media `mu` y la dispersión `theta`.
+media `mu` y la dispersión `sigma`.
 
 ## Funciones de la distribución
 
-Las Poisson y Binomial Negativa están en R (`dpois`, `dnbinom`, etc.). Para no repetir código,
-armamos funciones que usan la Poisson cuando θ es infinito y la Binomial Negativa en otro caso.
+La Poisson y la Binomial Negativa están en R (`dpois`, `dnbinom`, etc.). Para no repetir código,
+armamos funciones que usan la Poisson cuando σ = 0 y la Binomial Negativa en otro caso. En R, el
+parámetro `size` de la Binomial Negativa es 1/σ.
 
 ```{r}
-prob     <- function(y, mu, theta) ifelse(is.infinite(theta), dpois(y, mu), dnbinom(y, size = theta, mu = mu))
-acumulada <- function(y, mu, theta) ifelse(is.infinite(theta), ppois(y, mu), pnbinom(y, size = theta, mu = mu))
-cuantil  <- function(q, mu, theta) ifelse(is.infinite(theta), qpois(q, mu), qnbinom(q, size = theta, mu = mu))
+prob      <- function(y, mu, sigma) ifelse(sigma == 0, dpois(y, mu), dnbinom(y, size = 1 / sigma, mu = mu))
+acumulada <- function(y, mu, sigma) ifelse(sigma == 0, ppois(y, mu), pnbinom(y, size = 1 / sigma, mu = mu))
+cuantil   <- function(q, mu, sigma) ifelse(sigma == 0, qpois(q, mu), qnbinom(q, size = 1 / sigma, mu = mu))
 ```
 
 # Las métricas
 
 | Métrica | Qué mide | Mejor |
 | --- | --- | --- |
-| **Log score (NLL)** | $-\log P(y_{real})$: qué probabilidad le dio el modelo a lo que pasó. Castiga fuerte las sorpresas | más bajo |
+| **Log score (NLL)** | $-\log P(y_{real})$: qué probabilidad le dio el modelo a lo que pasó | más bajo |
 | **CRPS** | Distancia entre la distribución predicha y el valor real. Para conteos: $\sum_k \big(F(k) - \mathbb{1}\{y \le k\}\big)^2$ | más bajo |
 | **MAE** | Error absoluto de la media: solo mira el centro de la distribución | más bajo |
 | **Cobertura 90%** | Proporción de días en que el valor real cayó dentro del intervalo del 90% | cerca de 0,90 |
 | **Ancho 90%** | Ancho promedio de ese intervalo | más angosto, *si* cubre bien |
 
-El log score y el CRPS son **reglas de scoring propias**: en promedio, el mejor puntaje lo obtiene
+El log score y el CRPS son **reglas de puntuación propias** (*proper scoring rules*): en promedio, el mejor puntaje lo obtiene
 quien predice la distribución verdadera. NGBoost entrena justamente minimizando el log score.
 
 ```{r}
 # CRPS para conteos: suma sobre k = 0, 1, 2, ... de (F(k) - 1{y <= k})^2
-crps <- function(y, mu, theta, k_max = 600) {
+crps <- function(y, mu, sigma, k_max = 600) {
   k <- 0:k_max
-  F_k <- matrix(acumulada(rep(k, each = length(y)), rep(mu, length(k)), rep(theta, length(k))),
+  F_k <- matrix(acumulada(rep(k, each = length(y)), rep(mu, length(k)), rep(sigma, length(k))),
                 nrow = length(y))
   rowSums((F_k - outer(y, k, "<="))^2)
 }
 
 p[, `:=`(
-  nll  = -log(prob(n_viajes, mu, theta)),
-  crps = crps(n_viajes, mu, theta),
-  inf90 = cuantil(0.05, mu, theta), sup90 = cuantil(0.95, mu, theta),
-  inf80 = cuantil(0.10, mu, theta), sup80 = cuantil(0.90, mu, theta)
+  nll  = -log(prob(n_viajes, mu, sigma)),
+  crps = crps(n_viajes, mu, sigma),
+  inf90 = cuantil(0.05, mu, sigma), sup90 = cuantil(0.95, mu, sigma),
+  inf80 = cuantil(0.10, mu, sigma), sup80 = cuantil(0.90, mu, sigma)
 )]
 ```
 
@@ -110,12 +111,10 @@ g <- ggplot(largo, aes(value, modelo, fill = modelo)) +
 guardar(g, "01_metricas.png", alto = 4.5)
 ```
 
-**Lectura:**
-
 - **La Poisson** queda muy lejos en log score y su intervalo del 90% cubre solo ~57% de los días: es
   demasiado angosto, porque ignora la sobredispersión.
 - **GLM Binomial Negativa y GAMLSS** quedan muy parejos. GAMLSS no mejora en 2025, a pesar de que en
-  2024 modelar la dispersión mejoraba mucho el BIC. Lo discutimos más abajo.
+  2024 modelar la dispersión mejoraba mucho el BIC.
 - **NGBoost** gana en las tres métricas, y su cobertura es la más cercana a la nominal.
 
 # Calibración
@@ -130,8 +129,8 @@ sobre la diagonal.
 niveles <- seq(0.1, 0.95, by = 0.05)
 cobertura <- rbindlist(lapply(niveles, function(nivel) {
   p[, .(nominal = nivel,
-        observada = mean(n_viajes >= cuantil((1 - nivel) / 2, mu, theta) &
-                         n_viajes <= cuantil(1 - (1 - nivel) / 2, mu, theta))), by = modelo]
+        observada = mean(n_viajes >= cuantil((1 - nivel) / 2, mu, sigma) &
+                         n_viajes <= cuantil(1 - (1 - nivel) / 2, mu, sigma))), by = modelo]
 }))
 g <- ggplot(cobertura, aes(nominal, observada, colour = modelo)) +
   geom_abline(linetype = "dashed", colour = "grey50") +
@@ -159,8 +158,8 @@ Como los conteos son discretos, usamos el PIT "aleatorizado": un valor al azar e
 
 ```{r, fig.height = 6}
 set.seed(2026)
-p[, pit := acumulada(n_viajes - 1, mu, theta) +
-           runif(.N) * prob(n_viajes, mu, theta)]
+p[, pit := acumulada(n_viajes - 1, mu, sigma) +
+           runif(.N) * prob(n_viajes, mu, sigma)]
 g <- ggplot(p, aes(pit, fill = modelo)) +
   geom_histogram(breaks = seq(0, 1, 0.05), colour = "black", alpha = 0.85, show.legend = FALSE,
                  aes(y = after_stat(density))) +
@@ -187,15 +186,19 @@ sub <- rbind(
 referencia <- sub[modelo == "GLM Bin. Neg.", .(corte, nivel, nll_glm = nll)]
 sub <- merge(sub, referencia, by = c("corte", "nivel"))
 sub[, mejora := nll_glm - nll]
-dcast(sub, corte + nivel ~ modelo, value.var = "nll", fun.aggregate = function(x) round(x, 3))
+
+# Para la tabla sumamos, como referencia, el score de cada modelo en todo 2025
+tabla <- rbind(p[, .(nivel = "todos los días", nll = mean(nll)), by = modelo], sub[, .(modelo, nivel, nll)])
+tabla[, nivel := factor(nivel, levels = c("todos los días", levels(p$tipo_dia), levels(p$lluvia)))]
+dcast(tabla[, .(nivel, modelo, nll = round(nll, 3))], nivel ~ modelo, value.var = "nll")
 ```
 
-**Lectura:** GAMLSS mejora al GLM justo donde la hipótesis dice que hay más dispersión, en los
-días de lluvia y los fines de semana o feriados. Pierde en los días laborables secos, donde predice
-poca dispersión. NGBoost mejora en todos los subgrupos.
+GAMLSS mejora al GLM justo donde la hipótesis dice que hay más dispersión, en los
+días de lluvia y los fines de semana o feriados. Pierde en los días laborables, sobre todo en los secos,
+donde predice poca dispersión. NGBoost mejora en los cuatro subgrupos.
 
 ```{r, fig.height = 4.5}
-g <- ggplot(sub[modelo != "GLM Poisson"], aes(mejora, nivel, fill = modelo)) +
+g <- ggplot(sub[!modelo %in% c("GLM Poisson", "GLM Bin. Neg.")], aes(mejora, nivel, fill = modelo)) +
   geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "black", alpha = 0.85) +
   geom_vline(xintercept = 0) +
   facet_wrap(~ corte, scales = "free_y", ncol = 1) +
@@ -209,50 +212,72 @@ guardar(g, "04_mejora_por_subgrupo.png", alto = 4.5)
 # ¿NGBoost gana por la media o por la dispersión?
 
 NGBoost cambia dos cosas a la vez respecto del GLM: la **media** (con árboles en lugar de una fórmula
-lineal) y la **dispersión** (un θ distinto para cada día). Para separar las dos, armamos un modelo
-intermedio: la media de NGBoost, pero con **un solo θ** para todos los días. Ese θ lo estimamos
+lineal) y la **dispersión** (un σ distinto para cada día). Para separar las dos, armamos un modelo
+intermedio: la media de NGBoost, pero con **un solo σ** para todos los días. Ese σ lo estimamos
 por máxima verosimilitud con 2024, igual que hace el GLM.
 
 ```{r}
 e24 <- guardado$entrena_ngb
-theta_fijo <- optimize(function(th) -sum(dnbinom(e24$n_viajes, size = th, mu = e24$mu, log = TRUE)),
-                       interval = c(0.5, 200))$minimum
-theta_fijo
+sigma_fijo <- optimize(function(s) -sum(dnbinom(e24$n_viajes, size = 1 / s, mu = e24$mu, log = TRUE)),
+                       interval = c(0.005, 2))$minimum
+sigma_fijo
 
 ngb <- p[modelo == "NGBoost NB"]
 ablacion <- rbind(
-  p[modelo == "GLM Bin. Neg.", .(variante = "GLM: media lineal, θ fijo", nll = mean(nll), crps = mean(crps))],
-  ngb[, .(variante = "Media de NGBoost, θ fijo",
-          nll  = mean(-dnbinom(n_viajes, size = theta_fijo, mu = mu, log = TRUE)),
-          crps = mean(crps(n_viajes, mu, rep(theta_fijo, .N))))],
-  ngb[, .(variante = "NGBoost completo: media y θ por día", nll = mean(nll), crps = mean(crps))]
+  p[modelo == "GLM Bin. Neg.", .(variante = "GLM: media lineal, σ fijo", nll = mean(nll), crps = mean(crps))],
+  ngb[, .(variante = "Media de NGBoost, σ fijo",
+          nll  = mean(-dnbinom(n_viajes, size = 1 / sigma_fijo, mu = mu, log = TRUE)),
+          crps = mean(crps(n_viajes, mu, rep(sigma_fijo, .N))))],
+  ngb[, .(variante = "NGBoost completo: media y σ por día", nll = mean(nll), crps = mean(crps))]
 )
 ablacion[, lapply(.SD, round, 3), by = variante]
 ```
 
-La mayor parte de la mejora viene de la **media**: los árboles capturan cosas que el GLM lineal no
-puede, como la curva de la temperatura o estaciones con un patrón semanal propio. Lo que queda es
-el aporte de modelar la dispersión.
+En log score, algo más de la mitad de la mejora (55%) viene de la **media** y el resto (45%) de modelar
+la **dispersión**. En CRPS, casi toda viene de la media. Los árboles pueden capturar relaciones que el GLM
+lineal no puede, como la curva de la temperatura o estaciones con un patrón semanal propio.
 
-## ¿NGBoost aprendió que la dispersión cambia?
+## ¿Qué features usa cada parámetro?
 
-Miremos el θ que predice NGBoost para cada día de 2025, según el tipo de día y la lluvia. Recordá:
-**θ más chico = más dispersión**.
+NGBoost entrena **un conjunto de árboles por parámetro**: uno para μ y otro para σ. Podemos ver
+qué features usó más cada uno. Sumamos las 21 columnas de estación en una sola.
 
 ```{r, fig.height = 4.5}
-g <- ggplot(ngb, aes(theta, tipo_dia, fill = lluvia)) +
+imp <- data.table(parametro = c("μ (media)", "σ (dispersión)"), guardado$importancia)
+imp <- melt(imp, id.vars = "parametro", variable.name = "feature", value.name = "importancia")
+imp[grepl("^estacion", feature), feature := "estacion"]
+imp <- imp[, .(importancia = sum(importancia)), by = .(parametro, feature)]
+
+g <- ggplot(imp, aes(importancia, reorder(feature, importancia), fill = parametro)) +
+  geom_col(colour = "black", alpha = 0.8, show.legend = FALSE) +
+  facet_wrap(~ parametro) +
+  scale_fill_manual(values = c(col_violeta, col_coral)) +
+  labs(title = "NGBoost: importancia de cada feature", x = "Importancia (proporción)", y = NULL)
+guardar(g, "07_importancia_ngboost.png", alto = 4.5)
+```
+
+La estación es la feature más importante para los dos parámetros. La temperatura y el viento pesan más en
+la dispersión que en la media.
+
+## ¿Cómo cambia la dispersión predicha por NGBoost según el día?
+
+Comparamos el σ que predice NGBoost para cada día de 2025, según el tipo de día y la lluvia. Un σ más
+grande indica más dispersión.
+
+```{r, fig.height = 4.5}
+g <- ggplot(ngb, aes(sigma, tipo_dia, fill = lluvia)) +
   geom_boxplot(alpha = 0.85, outlier.size = 0.4, outlier.alpha = 0.3) +
-  geom_vline(xintercept = guardado$theta_glm_nb, linetype = "dashed") +
+  geom_vline(xintercept = guardado$sigma_glm_nb, linetype = "dashed") +
   scale_x_log10() +
   scale_fill_manual(values = c(seco = col_violeta, `con lluvia` = col_coral)) +
-  labs(title = "θ predicho por NGBoost en 2025",
-       subtitle = "Línea punteada: el θ único del GLM Binomial Negativa. Escala logarítmica",
-       x = "θ (más chico = más dispersión)", y = NULL)
-guardar(g, "05_theta_ngboost.png", alto = 4.5)
+  labs(title = "σ predicho por NGBoost en 2025",
+       subtitle = "Línea punteada: el σ único del GLM Binomial Negativa. Escala logarítmica",
+       x = "σ (más grande = más dispersión)", y = NULL)
+guardar(g, "05_sigma_ngboost.png", alto = 4.5)
 ```
 
 ```{r}
-ngb[, .(theta_mediana = round(median(theta), 1), dias = .N), by = .(tipo_dia, lluvia)][order(tipo_dia, lluvia)]
+ngb[, .(sigma_mediana = round(median(sigma), 3), filas = .N), by = .(tipo_dia, lluvia)][order(tipo_dia, lluvia)]
 ```
 
 ## ¿Por qué GAMLSS no mejora en 2025?
@@ -285,14 +310,15 @@ Dos días en la misma estación, el mismo mes y el mismo día de la semana:
 ejemplo <- p[estacion == "008 - Congreso" & fecha %in% as.IDate(c("2025-08-12", "2025-08-19"))]
 ejemplo[, dia := fifelse(precip_mm > 0, sprintf("martes 19/8: %.1f mm de lluvia", precip_mm),
                          "martes 12/8: seco")]
-ejemplo[, .(dia, modelo, real = n_viajes, media = round(mu, 1), theta = round(theta, 1),
+ejemplo[, .(dia = sprintf("%s (real: %d viajes)", dia, n_viajes), modelo,
+            media = round(mu, 1), sigma = round(sigma, 3),
             intervalo_80 = sprintf("%d a %d", inf80, sup80),
             intervalo_90 = sprintf("%d a %d", inf90, sup90))][order(dia, modelo)]
 ```
 
 ```{r, fig.height = 7}
-distribuciones <- ejemplo[modelo != "GLM Poisson", .(k = 0:160), by = .(dia, modelo, mu, theta, n_viajes)]
-distribuciones[, probabilidad := prob(k, mu, theta)]
+distribuciones <- ejemplo[modelo != "GLM Poisson", .(k = 0:160), by = .(dia, modelo, mu, sigma, n_viajes)]
+distribuciones[, probabilidad := prob(k, mu, sigma)]
 g <- ggplot(distribuciones, aes(k, probabilidad, fill = modelo)) +
   geom_col(width = 0.8, alpha = 0.9, show.legend = FALSE) +
   geom_vline(aes(xintercept = n_viajes), linewidth = 0.8, linetype = "dashed") +
@@ -305,31 +331,30 @@ g <- ggplot(distribuciones, aes(k, probabilidad, fill = modelo)) +
 guardar(g, "06_ejemplo_congreso.png", ancho = 10, alto = 7)
 ```
 
-**Qué muestra el ejemplo:**
-
-- **Día seco:** los tres modelos predicen alrededor de 90 viajes y pasaron 66, dentro de lo
-  esperable para todos. GAMLSS da la distribución más angosta (θ ≈ 20): para un martes seco espera
-  poca variabilidad.
+- **Día seco:** los cuatro modelos predicen alrededor de 90 viajes y hubo 66. Ese valor cae dentro del
+  intervalo del 90% de los tres modelos con Binomial Negativa, pero no del de la Poisson (78 a 110). De esos tres,
+  GAMLSS da la distribución más angosta (σ ≈ 0,05): para un martes seco espera poca variabilidad.
 - **Día de tormenta:** el GLM y GAMLSS bajan la media a ~18 viajes. GAMLSS además **ensancha** la
-  distribución (θ ≈ 4,6): un día de lluvia es más incierto. Es exactamente la hipótesis.
-- **NGBoost se equivoca en la tormenta:** predice ~42 viajes y pasaron 2. Los árboles aprenden por
+  distribución (σ ≈ 0,22): un día de lluvia es más incierto, en línea con nuestra hipótesis.
+- **NGBoost se equivoca en la tormenta:** predice ~43 viajes y hubo 2. Tampoco
+  predice más dispersión que en el día seco (σ ≈ 0,08 contra 0,09). Los árboles aprenden por
   cortes y **no extrapolan**. En 2024 hubo solo 4 días con más de 40 mm, así que para una lluvia de
   74,5 mm NGBoost repite lo que vio en esos pocos días. El GLM, con su fórmula exponencial, sí
   extrapola: cada milímetro resta ~2%, y con 74,5 mm la caída es grande.
 
-Es un buen recordatorio: el modelo que gana en promedio no gana en todos los casos. Los árboles son
+El modelo que gana en promedio no gana en todos los casos. Los árboles son
 flexibles dentro de lo que vieron, y los modelos lineales extrapolan mejor fuera de ese rango.
 
 # Conclusiones
 
-1. **La Poisson no sirve** para estos datos: ignora la sobredispersión y sus intervalos son
+1. **La Poisson no es adecuada** para estos datos: ignora la sobredispersión y sus intervalos son
    demasiado angostos.
-2. **La Binomial Negativa** corrige eso con un solo parámetro θ.
+2. **La Binomial Negativa** corrige eso con un solo parámetro σ.
 3. **La dispersión depende del día:** los fines de semana, feriados y días de lluvia son más
    variables. GAMLSS lo confirma con un BIC mucho mejor en 2024, y en 2025 mejora al GLM justo en
    esos días.
 4. **En 2025, NGBoost es el mejor** en log score, CRPS y MAE, con la cobertura más cercana a la nominal.
-   La mayor parte de la ganancia viene de una media más flexible. Modelar la dispersión agrega una
-   mejora menor.
+   En log score, algo más de la mitad de la ganancia viene de una media más flexible y el resto de
+   modelar la dispersión. En CRPS, casi toda viene de la media.
 5. **Modelar la dispersión no basta si la media se equivoca.** El año de test es distinto del de
-   entrenamiento, y eso pesa más que la forma de la dispersión.
+   entrenamiento: GAMLSS ajusta mejor que el GLM en 2024, pero no lo supera en 2025.
