@@ -326,8 +326,8 @@ ejemplo[, .(dia = sprintf("%s (real: %d viajes)", dia, n_viajes), modelo,
             intervalo_90 = sprintf("%d a %d", inf90, sup90))][order(dia, modelo)]
 ```
 
-```{r, fig.height = 7}
-distribuciones <- ejemplo[modelo != "GLM Poisson", .(k = 0:160), by = .(dia, modelo, mu, sigma, n_viajes)]
+```{r, fig.height = 8.5}
+distribuciones <- ejemplo[, .(k = 0:160), by = .(dia, modelo, mu, sigma, n_viajes)]
 distribuciones[, probabilidad := prob(k, mu, sigma)]
 g <- ggplot(distribuciones, aes(k, probabilidad, fill = modelo)) +
   geom_col(width = 0.8, alpha = 0.9, show.legend = FALSE) +
@@ -338,7 +338,7 @@ g <- ggplot(distribuciones, aes(k, probabilidad, fill = modelo)) +
        subtitle = "Línea punteada: lo que pasó realmente",
        x = "Viajes en el día", y = "Probabilidad") +
   theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank())
-guardar(g, "06_ejemplo_congreso.png", ancho = 10, alto = 7)
+guardar(g, "06_ejemplo_congreso.png", ancho = 10, alto = 8.5)
 ```
 
 - **Día seco:** los cuatro modelos predicen alrededor de 90 viajes y hubo 66. Ese valor cae dentro del
