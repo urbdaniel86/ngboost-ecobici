@@ -233,7 +233,17 @@ ablacion <- rbind(
 ablacion[, lapply(.SD, round, 3), by = variante]
 ```
 
-En log score, algo más de la mitad de la mejora (55%) viene de la **media** y el resto (45%) de modelar
+De la primera fila a la segunda solo cambia la media, y de la segunda a la tercera solo cambia σ. Con esas
+diferencias calculamos qué parte de la mejora total aporta cada una:
+
+```{r}
+aporte <- function(x) round(100 * -diff(x) / (x[1] - x[3]))   # % de la mejora en cada paso
+data.table(cambio = c("media", "dispersión"),
+           `% de la mejora en log score` = aporte(ablacion$nll),
+           `% de la mejora en CRPS`      = aporte(ablacion$crps))
+```
+
+En log score, algo más de la mitad de la mejora (56%) viene de la **media** y el resto (44%) de modelar
 la **dispersión**. En CRPS, casi toda viene de la media. Los árboles pueden capturar relaciones que el GLM
 lineal no puede, como la curva de la temperatura o estaciones con un patrón semanal propio.
 
